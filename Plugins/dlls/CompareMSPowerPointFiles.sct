@@ -56,6 +56,7 @@ var fso = new ActiveXObject("Scripting.FileSystemObject");
 var wsh = new ActiveXObject("WScript.Shell");
 var mergeApp;
 var ppObjList = new Array();
+var traceIds = [];
 
 function isAccessibleVBAProject(prs) {
   try {
@@ -177,14 +178,89 @@ function PluginOnEvent(eventType, obj) {
   mergeApp = obj;
   if (eventType == 1) {
     for (var i = 0; i < ppObjList.length; i++) {
-      runCleanup([function () { if (ppObjList[i].Presentations.Count === 0) ppObjList[i].Quit(); }], true);
+      traceId = traceIds[i];
+      runCleanup([function () { if (ppObjList[i].Presentations.Count === 0) traceAction("Quit", function () { ppObjList[i].Quit(); }); }], true);
       ppObjList[i] = null;
     }
     ppObjList.length = 0;
+    traceIds.length = 0;
   }
 }
 
+// PR 3875 diagnostic copy. Keep no Office references in the trace state.
+var tracePath = "", traceId = "", tracePhase = "", traceTime = 0, traceSeq = 0;
+function trace(event, phase, duration, detail) {
+  var out;
+  try {
+    var now = new Date().getTime();
+    if (!tracePath) {
+      var dir = wsh.ExpandEnvironmentStrings("%LOCALAPPDATA%") + "\\WinMergeOfficeDiagnostics";
+      if (!fso.FolderExists(dir)) {
+        try { fso.CreateFolder(dir); } catch (exists) {}
+      }
+      tracePath = dir + "\\" + PLUGIN_NAME + "-" + now + "-" + fso.GetTempName() + ".tsv";
+    }
+    out = fso.OpenTextFile(tracePath, 8, true, -1);
+    out.WriteLine([now, traceId, event, phase, duration, String(detail).replace(/[\r\n\t]/g, " ")].join("\t"));
+  } catch (ignored) {
+    tracePath = "";
+  } finally {
+    try { if (out) out.Close(); } catch (ignoredClose) {}
+  }
+}
+function traceBegin(phase) {
+  tracePhase = phase;
+  trace("BEGIN", phase, "", "");
+  traceTime = new Date().getTime();
+}
+function traceDone() {
+  trace("OK", tracePhase, new Date().getTime() - traceTime, "");
+  tracePhase = "Setup";
+  traceTime = new Date().getTime();
+}
+function traceError(e, kind) {
+  try { trace(kind, tracePhase, new Date().getTime() - traceTime, formatException(e)); } catch (ignored) {}
+}
+function traceAction(name, action) {
+  var oldPhase = tracePhase, oldTime = traceTime;
+  traceBegin(name);
+  try {
+    action();
+    traceDone();
+  } catch (e) {
+    traceError(e, "CLEANUP_ERROR");
+    throw e;
+  } finally {
+    tracePhase = oldPhase;
+    traceTime = oldTime;
+  }
+}
+function traceUnpack(fn, mode, src, dst, changed, subcode) {
+  traceId = String(++traceSeq);
+  tracePhase = "Setup";
+  var start = traceTime = new Date().getTime();
+  trace("START", mode, "", src);
+  var status = "FAILED";
+  try {
+    var result = fn(src, dst, changed, subcode);
+    if (result !== false) status = "SUCCESS";
+    return result;
+  } catch (e) {
+    traceError(e, "UNHANDLED");
+    throw e;
+  } finally {
+    trace("END", mode, new Date().getTime() - start, status);
+  }
+}
+function UnpackFile(src, dst, changed, subcode) {
+  return traceUnpack(diagFile, "File", src, dst, changed, subcode);
+}
+function UnpackFolder(src, dst, changed, subcode) {
+  return traceUnpack(diagFolder, "Folder", src, dst, changed, subcode);
+}
+
 function showPluginError(message) {
+  trace("DIALOG", tracePhase, "", message);
   mergeApp.MsgBox(message, 16, translate("${Error}") + " : " + PLUGIN_NAME);
 }
 
@@ -201,8 +277,12 @@ function showMissingShortcutTarget(shortcut, target) {
 
 function startPowerPoint() {
   try {
-    return new ActiveXObject("PowerPoint.Application");
+    traceBegin("Create");
+    var appObj = new ActiveXObject("PowerPoint.Application");
+    traceDone();
+    return appObj;
   } catch (e) {
+    traceError(e, "ERROR");
     var message = "";
     try {
       wsh.RegRead("HKEY_CLASSES_ROOT\\PowerPoint.Application\\CLSID\\");
@@ -233,6 +313,7 @@ function runCleanup(actions, preserveError) {
     try {
       actions[i]();
     } catch (e) {
+      traceError(e, "CLEANUP_ACTION_" + i);
       if (!cleanupFailed) {
         firstError = e;
         cleanupFailed = true;
@@ -258,7 +339,7 @@ function openPresentation(pp, filename, temporary) {
   return presentations.Open(filename, -1);
 }
 
-function UnpackFile(fileSrc, fileDst, pbChanged, pSubcode) {
+function diagFile(fileSrc, fileDst, pbChanged, pSubcode) {
   try {
     var fileSrc2 = fileSrc;
     if (fso.GetExtensionName(fileSrc2) === "lnk") {
@@ -276,9 +357,13 @@ function UnpackFile(fileSrc, fileDst, pbChanged, pSubcode) {
       if (!pp) {
         return false;
       }
+      traceIds.push(traceId);
       ppObjList.push(pp);
       var fo = fso.CreateTextFile(fileDst, true, true);
+      traceBegin("Open");
       var prs = openPresentation(pp, fileSrc2, temporary);
+      traceDone();
+      traceBegin("Extract");
 
       if (regRead(REGKEY_PATH + "CompareDocumentProperties", false)) {
         fo.WriteLine("[Document Properties]");
@@ -316,14 +401,16 @@ function UnpackFile(fileSrc, fileDst, pbChanged, pSubcode) {
           }
         }
       }
+      traceDone();
     } catch (e) {
+      traceError(e, "ERROR");
       preserveError = true;
       throw e;
     } finally {
       runCleanup([
-        function () { if (fo) fo.Close(); },
+        function () { if (fo) traceAction("OutputClose", function () { fo.Close(); }); },
         function () { if (prs) prs.Saved = true; },
-        function () { if (prs) prs.Close(); },
+        function () { if (prs) traceAction("Close", function () { prs.Close(); }); },
         function () { prs = null; fo = null; },
         function () { if (temporary.folder) temporary.folder.Delete(true); }
       ], preserveError);
@@ -337,7 +424,9 @@ function UnpackFile(fileSrc, fileDst, pbChanged, pSubcode) {
     pbChanged = true;
     pSubcode = 0;
 
+    traceBegin("GC");
     CollectGarbage();
+    traceDone();
 
     var result = new ActiveXObject("Scripting.Dictionary");
     result.Add(0, true);
@@ -345,6 +434,7 @@ function UnpackFile(fileSrc, fileDst, pbChanged, pSubcode) {
     result.Add(2, pSubcode);
     return result.Items();
   } catch (e) {
+    traceError(e, "FAILURE");
     showPluginError(formatException(e));
     return false;
   }
@@ -358,7 +448,7 @@ function IsFolder(file) {
   return regRead(REGKEY_PATH + "UnpackToFolder", false);
 }
 
-function UnpackFolder(fileSrc, folderDst, pbChanged, pSubcode) {
+function diagFolder(fileSrc, folderDst, pbChanged, pSubcode) {
   try {
     var fileSrc2 = fileSrc;
     if (fso.GetExtensionName(fileSrc2) === "lnk") {
@@ -377,8 +467,12 @@ function UnpackFolder(fileSrc, folderDst, pbChanged, pSubcode) {
       if (!pp) {
         return false;
       }
+      traceIds.push(traceId);
       ppObjList.push(pp);
+      traceBegin("Open");
       var prs = openPresentation(pp, fileSrc2, temporary);
+      traceDone();
+      traceBegin("Extract");
 
       if (regRead(REGKEY_PATH + "CompareDocumentProperties", false)) {
         var fo = fso.CreateTextFile(fso.BuildPath(folderDst, "(0)DocumentProperties.txt"), true, true);
@@ -422,14 +516,16 @@ function UnpackFolder(fileSrc, folderDst, pbChanged, pSubcode) {
           }
         }
       }
+      traceDone();
     } catch (e) {
+      traceError(e, "ERROR");
       preserveError = true;
       throw e;
     } finally {
       runCleanup([
-        function () { if (fo) fo.Close(); },
+        function () { if (fo) traceAction("OutputClose", function () { fo.Close(); }); },
         function () { if (prs) prs.Saved = true; },
-        function () { if (prs) prs.Close(); },
+        function () { if (prs) traceAction("Close", function () { prs.Close(); }); },
         function () { prs = null; fo = null; },
         function () { if (temporary.folder) temporary.folder.Delete(true); }
       ], preserveError);
@@ -443,7 +539,9 @@ function UnpackFolder(fileSrc, folderDst, pbChanged, pSubcode) {
     pbChanged = true;
     pSubcode = 0;
 
+    traceBegin("GC");
     CollectGarbage();
+    traceDone();
 
     var result = new ActiveXObject("Scripting.Dictionary");
     result.Add(0, true);
@@ -451,6 +549,7 @@ function UnpackFolder(fileSrc, folderDst, pbChanged, pSubcode) {
     result.Add(2, pSubcode);
     return result.Items();
   } catch (e) {
+    traceError(e, "FAILURE");
     showPluginError(formatException(e));
     return false;
   }
